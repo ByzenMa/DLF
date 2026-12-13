@@ -16,6 +16,21 @@ from ...subNets import BertTextEncoder
 from ...subNets.transformers_encoder.transformer import TransformerEncoder
 
 
+class TextGuidedReliabilityGate(nn.Module):
+    """Predict a per-sample correction to the feature expert logits."""
+
+    def __init__(self, embed_dim, num_experts):
+        super().__init__()
+        self.scale = nn.Parameter(torch.zeros(()))
+        self.projection = nn.Linear(4 * embed_dim, num_experts)
+
+    def forward(self, text, modality):
+        interaction = torch.cat(
+            [text, modality, text * modality, (text - modality).abs()], dim=-1
+        )
+        return self.scale * self.projection(interaction)
+
+
 class GatedExpertFusion(nn.Module):
     """Fuse feature and shared experts with PLE-style feature/shared gates."""
 
@@ -26,18 +41,24 @@ class GatedExpertFusion(nn.Module):
         self.feature_gate = nn.Linear(embed_dim, num_total_experts)
         self.shared_gate = nn.Linear(embed_dim, num_total_experts)
 
+        self.reliability_gate = None
+
     @staticmethod
-    def _gated_sum(expert_outputs, gate, gate_input):
-        gate_weights = F.softmax(gate(gate_input.mean(dim=0)), dim=-1).transpose(0, 1)
+    def _gated_sum(expert_outputs, logits):
+        gate_weights = F.softmax(logits, dim=-1).transpose(0, 1)
         return (expert_outputs * gate_weights[:, None, :, None]).sum(dim=0)
 
-    def forward(self, feature_x, shared_x, shared_experts):
+    def forward(self, feature_x, shared_x, shared_experts, text_context=None):
         expert_outputs = [expert(feature_x) for expert in self.feature_experts]
         expert_outputs.extend(expert(shared_x) for expert in shared_experts)
         expert_outputs = torch.stack(expert_outputs, dim=0)
 
-        feature_out = self._gated_sum(expert_outputs, self.feature_gate, feature_x)
-        shared_out = self._gated_sum(expert_outputs, self.shared_gate, shared_x)
+        pooled = feature_x.mean(dim=0)
+        feature_logits = self.feature_gate(pooled)
+        if self.reliability_gate is not None:
+            feature_logits = feature_logits + self.reliability_gate(text_context, pooled)
+        feature_out = self._gated_sum(expert_outputs, feature_logits)
+        shared_out = self._gated_sum(expert_outputs, self.shared_gate(shared_x.mean(dim=0)))
         return feature_out, shared_out
 
 
@@ -57,9 +78,11 @@ class SLEExtractionLayer(nn.Module):
         return GatedExpertFusion(feature_experts, embed_dim, num_shared_experts)
 
     def forward(self, x_l, x_a, x_v, shared_l, shared_a, shared_v):
+        # Use the incoming text stream, before this layer updates it.
+        text_context = x_l.mean(dim=0) if self.audio_fusion.reliability_gate is not None else None
         x_l, shared_l = self.text_fusion(x_l, shared_l, self.shared_experts)
-        x_a, shared_a = self.audio_fusion(x_a, shared_a, self.shared_experts)
-        x_v, shared_v = self.video_fusion(x_v, shared_v, self.shared_experts)
+        x_a, shared_a = self.audio_fusion(x_a, shared_a, self.shared_experts, text_context)
+        x_v, shared_v = self.video_fusion(x_v, shared_v, self.shared_experts, text_context)
         return x_l, x_a, x_v, shared_l, shared_a, shared_v
 
 
@@ -201,6 +224,15 @@ class DLF_sle(nn.Module):
         self.proj1 = nn.Linear(combined_dim, combined_dim)
         self.proj2 = nn.Linear(combined_dim, combined_dim)
         self.out_layer = nn.Linear(combined_dim, output_dim)
+
+        # Initialize last so enabling the gate preserves seeded backbone weights.
+        self.use_reliability_gate = self.use_sle and getattr(args, "use_reliability_gate", False)
+        if self.use_reliability_gate:
+            for layer in self.sle_layers:
+                for fusion in (layer.audio_fusion, layer.video_fusion):
+                    fusion.reliability_gate = TextGuidedReliabilityGate(
+                        self.d_l, fusion.feature_gate.out_features
+                    )
 
     @staticmethod
     def _get_sequence_lengths(args):
